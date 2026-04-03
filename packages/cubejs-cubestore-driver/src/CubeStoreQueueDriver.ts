@@ -79,11 +79,16 @@ class CubestoreQueueDriverConnection implements QueueDriverConnectionInterface {
       values.push(options.orphanedTimeout);
     }
 
+    const useExternalId = options.externalId && await this.driver.hasCapability('queueExternalId');
+    if (useExternalId) {
+      values.push(options.externalId!);
+    }
+
     values.push(this.prefixKey(this.redisHash(queryKey)));
     values.push(JSON.stringify(data));
 
     const exclusive = queryKey.persistent && await this.driver.hasCapability('queueExclusive');
-    const rows = await this.driver.query(`QUEUE ADD${exclusive ? ' EXCLUSIVE' : ''} PRIORITY ?${options.orphanedTimeout ? ' ORPHANED ?' : ''} ? ?`, values);
+    const rows = await this.driver.query(`QUEUE ADD${exclusive ? ' EXCLUSIVE' : ''} PRIORITY ?${options.orphanedTimeout ? ' ORPHANED ?' : ''}${useExternalId ? ' EXTERNAL_ID ?' : ''} ? ?`, values);
     if (rows && rows.length) {
       return [
         rows[0].added === 'true' ? 1 : 0,
@@ -200,10 +205,17 @@ class CubestoreQueueDriverConnection implements QueueDriverConnectionInterface {
     return [active, toProcess, defs];
   }
 
-  public async getResult(queryKey: QueryKey): Promise<unknown> {
-    const rows = await this.driver.query('QUEUE RESULT ?', [
-      this.prefixKey(this.redisHash(queryKey)),
-    ]);
+  public async getResult(queryKey: QueryKey, externalId?: string): Promise<unknown> {
+    const params: string[] = [];
+
+    const passExternalId = externalId && await this.driver.hasCapability('queueExternalId');
+    if (passExternalId) {
+      params.push(externalId);
+    }
+
+    params.push(this.prefixKey(this.redisHash(queryKey)));
+
+    const rows = await this.driver.query(`QUEUE RESULT ${passExternalId ? 'EXTERNAL_ID ? ' : ''}?`, params);
     if (rows && rows.length) {
       return this.decodeQueryDefFromRow(rows[0], 'getResult');
     }

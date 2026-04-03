@@ -4,6 +4,7 @@ import { pausePromise } from '@cubejs-backend/shared';
 import crypto from 'crypto';
 
 import { QueryQueue, QueryQueueOptions } from '../../src';
+import { ContinueWaitError } from '../../src/orchestrator/ContinueWaitError';
 import { processUidRE } from '../../src/orchestrator/utils';
 
 export type QueryQueueTestOptions = Pick<QueryQueueOptions, 'cacheAndQueueDriver' | 'cubeStoreDriverFactory'> & {
@@ -179,7 +180,7 @@ export const QueryQueueTest = (name: string, options: QueryQueueTestOptions) => 
     test('stage reporting', async () => {
       const resultPromise = queue.executeInQueue('delay', '1', { delay: 200, result: '1' }, 0, {
         stageQueryKey: '1',
-        requestId: 'request-id',
+        requestId: '9f056234-aa57-4702-ab30-145221da6a46-span-1',
         spanId: 'span-id'
       });
       await delayFn(null, 50);
@@ -191,13 +192,13 @@ export const QueryQueueTest = (name: string, options: QueryQueueTestOptions) => 
     test('priority stage reporting', async () => {
       const resultPromise1 = queue.executeInQueue('delay', '31', { delay: 200, result: '1' }, 20, {
         stageQueryKey: '12',
-        requestId: 'request-id',
+        requestId: '4274691a-5f4c-480e-89c4-d2b9d989891c-span-1',
         spanId: 'span-id'
       });
       await delayFn(null, 50);
       const resultPromise2 = queue.executeInQueue('delay', '32', { delay: 200, result: '1' }, 10, {
         stageQueryKey: '12',
-        requestId: 'request-id',
+        requestId: '000bce99-b987-4649-ae5e-1178532929f5-span-1',
         spanId: 'span-id'
       });
       await delayFn(null, 50);
@@ -464,5 +465,94 @@ export const QueryQueueTest = (name: string, options: QueryQueueTestOptions) => 
       await queue.queueDriver.release(redisClient);
       await queue.queueDriver.release(redisClient2);
     });
+
+    test('no-cache queries should not loop with concurrent clients', async () => {
+      const query: QueryKey = ['select * from no_cache_test', []];
+
+      // Two clients execute the same query concurrently with different requestIds.
+      // delay=1500ms > continueWaitTimeout=1s, so both will get ContinueWaitError.
+      const clientA = queue
+        .executeInQueue('delay', query, { delay: 1500, result: '1' }, 0, {
+          stageQueryKey: query, requestId: '70b0b0a6-60ff-43ee-95ca-b5a3d864879f-span-1', spanId: 'span-A'
+        })
+        .catch(e => e);
+      const clientB = queue
+        .executeInQueue('delay', query, { delay: 1500, result: '1' }, 0, {
+          stageQueryKey: query, requestId: '8030e1f2-5e14-4241-9481-46e34d478131-span-1', spanId: 'span-B'
+        })
+        .catch(e => e);
+
+      const [errA, errB] = await Promise.all([clientA, clientB]);
+      expect(errA).toBeInstanceOf(ContinueWaitError);
+      expect(errB).toBeInstanceOf(ContinueWaitError);
+
+      await awaitProcessing();
+
+      // Both clients retry (with new span suffix, same UUID prefix).
+      // Both should find the existing result without triggering re-execution.
+      const [resultA, resultB] = await Promise.all([
+        queue.executeInQueue('delay', query, { delay: 1500, result: '1' }, 0, {
+          stageQueryKey: query, requestId: '70b0b0a6-60ff-43ee-95ca-b5a3d864879f-span-2', spanId: 'span-A2'
+        }),
+        queue.executeInQueue('delay', query, { delay: 1500, result: '1' }, 0, {
+          stageQueryKey: query, requestId: '8030e1f2-5e14-4241-9481-46e34d478131-span-2', spanId: 'span-B2'
+        }),
+      ]);
+
+      expect(resultA).toBeDefined();
+      expect(resultB).toBeDefined();
+
+      // The query handler should have been called exactly once, not re-queued on retry
+      expect(delayCount).toBe(1);
+    });
+
+    test('single client long polling loop should not re-execute query', async () => {
+      jest.setTimeout(30 * 1000);
+
+      const query: QueryKey = ['select * from long_poll_loop_test', []];
+      const requestUuid = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
+      let spanCounter = 1;
+
+      // Emulate query orchestrator long polling loop:
+      // client keeps calling executeInQueue with the same requestId UUID prefix
+      // and incrementing span suffix, just like the real orchestrator does on
+      // ContinueWaitError retries. No manual awaitProcessing — query executes
+      // naturally in the background while the client retries.
+      let result: any = null;
+      const deadline = Date.now() + 10000;
+
+      while (Date.now() < deadline) {
+        try {
+          result = await queue.executeInQueue('delay', query, { delay: 1500, result: '1' }, 0, {
+            stageQueryKey: query,
+            requestId: `${requestUuid}-span-${spanCounter++}`,
+            spanId: `span-${spanCounter}`,
+          });
+          break;
+        } catch (e) {
+          if (e instanceof ContinueWaitError) {
+            // eslint-disable-next-line no-continue
+            continue;
+          }
+          throw e;
+        }
+      }
+
+      expect(result).toBeDefined();
+      // The query handler should have been called exactly once, not re-queued on retry
+      expect(delayCount).toBe(1);
+
+      // CubeStore supports read-many via external_id, so the result should
+      // still be available. Local driver consumes the result on first read.
+      if (options.cacheAndQueueDriver === 'cubestore') {
+        const secondResult = await queue.executeInQueue('delay', query, { delay: 1500, result: '1' }, 0, {
+          stageQueryKey: query,
+          requestId: `${requestUuid}-span-${spanCounter++}`,
+          spanId: `span-${spanCounter}`,
+        });
+        expect(secondResult).toBeDefined();
+        expect(delayCount).toBe(1);
+      }
+    }, 30000);
   });
 };
